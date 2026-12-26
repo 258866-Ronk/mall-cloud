@@ -1,0 +1,40 @@
+name: Stock concurrency on H2 and MySQL
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Run stock tests on H2 and disposable MySQL 8.4
+        run: |
+          export STOCK_CI_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$STOCK_CI_PASSWORD"
+          db=$(docker run --rm -d -p 127.0.0.1::3306 -e MYSQL_DATABASE=stock_ci \
+            -e MYSQL_RANDOM_ROOT_PASSWORD=yes -e MYSQL_USER=stock_test \
+            -e MYSQL_PASSWORD="$STOCK_CI_PASSWORD" mysql:8.4)
+          trap 'docker stop "$db" >/dev/null' EXIT
+          export STOCK_CI_PORT=$(docker port "$db" 3306/tcp | cut -d: -f2)
+          for i in {1..60}; do
+            if docker exec "$db" mysqladmin ping -h 127.0.0.1 --silent; then break; fi
+            sleep 2
+          done
+          docker exec "$db" mysqladmin ping -h 127.0.0.1 --silent
+          mvn -B -ntp -pl mall-stock-service -am test -Dstock.mysql=true
+      - name: Require a passing suite on both databases
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as xml
+          root = pathlib.Path("mall-stock-service/target/surefire-reports")
+          for test in ("StockConcurrencyTest", "MySqlStockConcurrencyTest"):
+              suite = xml.parse(root / f"TEST-com.mallcloud.stock.{test}.xml").getroot()
+              assert int(suite.get("tests")) >= 3
+              assert all(int(suite.get(k)) == 0 for k in ("skipped", "errors", "failures"))
+          PY
